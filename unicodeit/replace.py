@@ -15,9 +15,21 @@ PLACEHOLDER_RE = re.compile('[\uf000-\uf8ff]')
 BRACE_PLACEHOLDERS = {'{': '\ue000', '}': '\ue001'}
 SPACE_PLACEHOLDER = '\ue002'
 
+# Accents: the ones in COMBININGMARKS, and symbols that are combining marks, like \widehat. \not goes
+# before a symbol instead of taking an argument.
+ACCENTS = {l[1:]: mark for l, mark in REPLACEMENTS
+           if re.fullmatch(r'\\[A-Za-z]+', l) and len(mark) == 1
+           and unicodedata.category(mark).startswith('M') and l != '\\not'}
+ACCENTS.update((l[1:], mark) for l, mark in COMBININGMARKS)
+# Accents that are lines, so they can be drawn over (or under, or through) several characters.
+LINE_ACCENTS = {'overline', 'overbar', 'bar', 'underline', 'underbar', 'doubleunderline', 'strikethrough'}
+# Commands that give their argument one of TeX's math classes, as in \mathrel{R}.
+CLASS_COMMANDS = ['math' + c for c in ('ord', 'op', 'bin', 'rel', 'open', 'close', 'punct', 'inner')]
+WHOLE_ARGUMENT_RE = re.compile(r'\\(' + '|'.join([*ACCENTS, *CLASS_COMMANDS]) + r')(?![A-Za-z])')
+
 # Commands whose arguments may be written without braces, as in \dot x, \sqrt2, or
 # \frac12: an argument is then the next character or command, as in TeX.
-ONE_ARGUMENT = [c[0][1:] for c in COMBININGMARKS] + [
+ONE_ARGUMENT = [*ACCENTS, *CLASS_COMMANDS] + [
     'sqrt', 'mathbb', 'mathbf', 'mathbfit', 'mathbold', 'mathcal', 'mathds', 'mathfrak',
     'mathit', 'mathrm', 'mathsf', 'mathsfbf', 'mathsfbfit', 'mathsfit', 'mathtt']
 ARGUMENT = r'\s*(\{[^{}]*\}|\\[A-Za-z]+|[^\s{}\\])'
@@ -127,6 +139,7 @@ MATH_SPACE_COMMANDS = [
     (re.compile(r'\\>'), '\u2004'),                  # same as \:
     (re.compile(r'\\!|\\neg(?:thin|med|thick)space(?![A-Za-z])'), ''),
 ]
+NEGATIVE_SPACE_RE = re.compile(r'\s*\\!')
 MATH_CLASS = {chr(c): cls for cls, first, last in MATHCLASSES for c in range(first, last + 1)}
 SCRIPT_CHARS = {u for _, u in SUBSUPERSCRIPTS if not u.isascii()}
 # Symbols whose LaTeX ends in a letter match only whole command names, as in TeX,
@@ -180,6 +193,17 @@ def _expand_script_group(m) -> str:
 def _width(text: str) -> int:
     """Columns that text takes in a monospaced font (combining marks take none)."""
     return sum(not unicodedata.category(c).startswith('M') for c in text)
+
+
+def _characters(text: str):
+    """The characters of text, each with the combining marks that follow it."""
+    characters = []
+    for c in text:
+        if characters and unicodedata.category(c).startswith('M'):
+            characters[-1] += c
+        else:
+            characters.append(c)
+    return characters
 
 
 def _pad(text: str, width: int, align: str = 'center') -> str:
@@ -397,16 +421,69 @@ class _Converter:
 
     def limits(self, f: str, m):
         """\\sum, \\lim, ... with their limits (in inline style) above and below, and where they end."""
-        scripts, end = _scripts(f, m.end())
-        if not scripts:
-            return None
         name = m.group(1)
         symbol = name if name in OPERATOR_NAMES else self.restore(replace('\\' + name))
+        return self.symbol_limits(symbol, f, m.end())
+
+    def symbol_limits(self, symbol: str, f: str, end: int):
+        """An operator with the limits that start at f[end], and where they end, or None without limits."""
+        scripts, end = _scripts(f, end)
+        if not scripts:
+            return None
         blocks = [self.nested(scripts['^'], script=True, display=False)[0]] if '^' in scripts else []
         blocks += [[symbol]]
         blocks += [self.nested(scripts['_'], script=True, display=False)[0]] if '_' in scripts else []
         axis = len(blocks[0]) if '^' in scripts else 0
         return self.protect('\n'.join(_stack(blocks)), 'op', axis), end
+
+    def whole_arguments(self, f: str) -> str:
+        """Set aside accents and commands like \\mathrel with their arguments, converted on their own."""
+        out = ''
+        position = 0
+        while m := WHOLE_ARGUMENT_RE.search(f, position):
+            out += f[position:m.start()]
+            group = _brace_group(f, m.end())
+            if group is None:  # not complete: keep the command as it is
+                out += m.group(0)
+                position = m.end()
+                continue
+            contents, position = group
+            text = ' '.join(self.nested(contents, self.script, False)[0])
+            if m.group(1) in ACCENTS:
+                # \hat{} and so on are symbols in REPLACEMENTS
+                out += self.accent(m.group(1), text) if text else f[m.start():position]
+                continue
+            cls = m.group(1)[len('math'):]
+            if cls == 'op' and not text and (s := NEGATIVE_SPACE_RE.match(f, position)):
+                # \mathop{}\!d, a differential: the space of an operator, but only before it.
+                # TeX has no space there at the start of a formula or after an opening delimiter.
+                position = s.end()
+                out += '' if re.search(r'(?:^|[{(\[])\s*$', out) else self.protect('', 'before op')
+            elif cls == 'op' and text and self.display and (limits := self.symbol_limits(text, f, position)):
+                out += limits[0]
+                position = limits[1]
+            else:
+                # A symbol already in the class stays, so that it can also be a super- or subscript.
+                out += text if text and MATH_CLASS.get(text) == cls else self.protect(text, cls)
+        return out + f[position:]
+
+    def accent(self, name: str, text: str) -> str:
+        """Converted text with an accent. An accent that isn't a line fits only one character, so
+        over more of them it stays as LaTeX."""
+        characters = _characters(text)
+        cls = MATH_CLASS.get(characters[0][0], 'ord')
+        scripts = all(c[0] in SCRIPT_CHARS or MATH_CLASS.get(c[0]) == 'attach' for c in characters[1:])
+        if re.search(r'[\\^_]', text):  # something in it wasn't converted
+            text = f'\\{name}{{{text}}}'
+        elif len(characters) == 1 or scripts and (name == 'bar' or name not in LINE_ACCENTS):
+            # The accent of x_1 goes on the x.
+            text = characters[0] + ACCENTS[name] + ''.join(characters[1:])
+            return self.protect(text, 'ord' if cls in ('attach', 'space') else cls)
+        elif name in LINE_ACCENTS:
+            text = ''.join(c + ACCENTS[name] for c in characters)
+        else:
+            text = f'\\{name}{{{text}}}'
+        return self.protect(text, 'ord')
 
     def atoms(self, line: str):
         """Split a line into [text, class] atoms with TeX's math classes."""
@@ -447,6 +524,7 @@ class _Converter:
         """Space a line of converted math the way TeX does, ignoring typed spaces."""
         out = ''
         previous = None
+        after_space = False  # whether a space was just added, with only empty atoms since
         for atom in self.atoms(line):
             if previous is not None and 'space' not in (previous[1], atom[1]):
                 left = 'ord' if previous[1] == 'raw' else previous[1]
@@ -454,9 +532,16 @@ class _Converter:
                 # An unconverted command keeps the space that ends it, as in \foo x.
                 ends_command = (previous[1] == 'raw' and re.search('[A-Za-z]$', previous[0])
                                 and re.match('[A-Za-z0-9]', atom[0]))
-                if (left, right) in (SCRIPT_SPACED if self.script else SPACED) or ends_command:
+                # 'before op' is an operator that has space only before it. An empty atom, as from
+                # \mathrel{}, has one space around it, not two.
+                right = 'op' if right == 'before op' else right
+                spaced = (left, right) in (SCRIPT_SPACED if self.script else SPACED)
+                if (spaced or ends_command) and not after_space:
                     out += ' '
+                    after_space = True
             out += atom[0]
+            if self.restore(atom[0]):
+                after_space = False
             previous = atom
         return out
 
@@ -484,6 +569,10 @@ class _Converter:
         if self.vulgar_fractions:
             f = NUMBER_FRACTION_RE.sub(
                 lambda m: VULGAR_FRACTIONS.get((m.group(1), m.group(2)), m.group(0)), f)
+        # Catch cases like \not\subset and \not\in and convert them to
+        # use the combining character slash as in \slash{\subset}
+        f = re.sub(r'\\not(\\[A-Za-z]+)', r'\\slash{\1}', f)
+        f = self.whole_arguments(f)
         if self.display:
             f = self.display_layout(f)
         f = MATRIX_RE.sub(lambda m: self.matrix(m.group(1), m.group(2)), f)
@@ -499,26 +588,15 @@ class _Converter:
                    lambda m: '\\sqrt[' + m.group(1).strip() + ']' if m.group(1).strip() in ('3', '4')
                    else '^{' + m.group(1).strip() + '}\\sqrt', f)
 
-        # Catch cases like \not\subset and \not\in and convert them to
-        # use the combining character slash as in \slash{\subset}
-        f = re.sub(r'\\not(\\[A-z]+)', r'\\slash{\1}', f)
         # Remove delimiter sizing, which plain text can't show: \left( -> ( and
         # \bigl\{ -> \{. The null delimiters \left. and \right. disappear.
         f = re.sub(r'\\(?:left|right)\s*\.', '', f)
         f = re.sub(r'\\(?:left|right|middle|[Bb]igg?[lrm]?)(?![A-Za-z])\s*', '', f)
-        # escape combining marks with a space after the backslash
-        for c in COMBININGMARKS:
-            f = f.replace(c[0] + '{', '\\ ' + c[0][1:] + '{')
-
         # replace
         for r, whole_command in zip(REPLACEMENTS, WHOLE_COMMANDS):
             u = BRACE_PLACEHOLDERS.get(r[1], r[1])
             if r[0] in f:
                 f = whole_command.sub(lambda _: u, f) if whole_command else f.replace(r[0], u)
-
-            # check whether it was escaped for combining marks but has empty braces
-            if r[0].endswith('{}'):
-                f = f.replace('\\ ' + r[0][1:], u)
 
         # expand groups of sub- and superscripts, _{01234} and ^{01234}, if every
         # character in them has one (spaces stay as they are)
@@ -527,24 +605,6 @@ class _Converter:
         # now replace subsuperscripts
         for r in SUBSUPERSCRIPTS:
             f = f.replace(r[0], r[1])
-
-        # process combining marks first
-        for c in COMBININGMARKS:
-            escaped_latex = f'\\ {c[0][1:]}{{'
-            while escaped_latex in f:
-                i = f.index(escaped_latex)
-                if len(f) <= i + len(escaped_latex):
-                    # incomplete: unescape and continue
-                    f = f[:i] + c[0] + '{'
-                    continue
-
-                combined_char = f[i + len(escaped_latex)]
-
-                remainder = ''
-                if len(f) >= i + len(escaped_latex) + 2:
-                    remainder = f[i + len(escaped_latex) + 2:]
-
-                f = f[:i] + combined_char + c[1] + remainder
 
         # Fractions, \frac{a + b}{c} -> (a + b)/c or stacked in display style,
         # roots with parentheses unless single terms, √(1 + 2), and grouping

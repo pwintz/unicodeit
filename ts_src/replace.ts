@@ -51,9 +51,22 @@ const PLACEHOLDER_RE = /[\uF000-\uF8FF]/g;
 const BRACE_PLACEHOLDERS: Record<string, string> = { '{': '\uE000', '}': '\uE001' };
 const SPACE_PLACEHOLDER = '\uE002';
 
+// Accents: the ones in combiningmarks, and symbols that are combining marks, like \widehat. \not goes
+// before a symbol instead of taking an argument.
+const ACCENTS = new Map<string, string>([
+    ...replacements.filter(([latex, u]) => /^\\[A-Za-z]+$/.test(latex) && /^\p{M}$/u.test(u) && latex != '\\not'),
+    ...combiningmarks,
+].map(([latex, mark]) => [latex.slice(1), mark] as [string, string]));
+// Accents that are lines, so they can be drawn over (or under, or through) several characters.
+const LINE_ACCENTS = new Set(['overline', 'overbar', 'bar', 'underline', 'underbar', 'doubleunderline', 'strikethrough']);
+// Commands that give their argument one of TeX's math classes, as in \mathrel{R}.
+const CLASS_COMMANDS = ['ord', 'op', 'bin', 'rel', 'open', 'close', 'punct', 'inner'].map((c) => 'math' + c);
+const WHOLE_ARGUMENT_RE = new RegExp('\\\\(' + [...ACCENTS.keys(), ...CLASS_COMMANDS].join('|') + ')(?![A-Za-z])', 'g');
+const NEGATIVE_SPACE_RE = /\s*\\!/y;
+
 // Commands whose arguments may be written without braces, as in \dot x, \sqrt2, or
 // \frac12: an argument is then the next character or command, as in TeX.
-const ONE_ARGUMENT = [...combiningmarks.map((c) => c[0].slice(1)),
+const ONE_ARGUMENT = [...ACCENTS.keys(), ...CLASS_COMMANDS,
     'sqrt', 'mathbb', 'mathbf', 'mathbfit', 'mathbold', 'mathcal', 'mathds', 'mathfrak',
     'mathit', 'mathrm', 'mathsf', 'mathsfbf', 'mathsfbfit', 'mathsfit', 'mathtt'];
 const ARGUMENT = String.raw`\s*(\{[^{}]*\}|\\[A-Za-z]+|[^\s{}\\])`;
@@ -210,6 +223,16 @@ function width(text: string): number {
     let n = 0;
     for (const c of text) if (!/\p{M}/u.test(c)) n++;
     return n;
+}
+
+// The characters of text, each with the combining marks that follow it.
+function characters(text: string): string[] {
+    const out: string[] = [];
+    for (const c of text) {
+        if (out.length && /\p{M}/u.test(c)) out[out.length - 1] += c;
+        else out.push(c);
+    }
+    return out;
 }
 
 function pad(text: string, w: number, align: 'center' | 'left' = 'center'): string {
@@ -420,16 +443,79 @@ class Converter {
 
     // \sum, \lim, ... with their limits (in inline style) above and below, and where they end.
     limits(f: string, m: RegExpExecArray): [string, number] | null {
-        const [scripts, end] = parseScripts(f, m.index + m[0].length);
-        if (!Object.keys(scripts).length) return null;
         const name = m[1];
         const symbol = OPERATOR_NAMES.has(name) ? name : replace('\\' + name);
+        return this.symbolLimits(symbol, f, m.index + m[0].length);
+    }
+
+    // An operator with the limits that start at f[start], and where they end, or null without limits.
+    symbolLimits(symbol: string, f: string, start: number): [string, number] | null {
+        const [scripts, end] = parseScripts(f, start);
+        if (!Object.keys(scripts).length) return null;
         const blocks: string[][] = [];
         if ('^' in scripts) blocks.push(this.nested(scripts['^'], true, false)[0]);
         blocks.push([symbol]);
         if ('_' in scripts) blocks.push(this.nested(scripts['_'], true, false)[0]);
         const axis = '^' in scripts ? blocks[0].length : 0;
         return [this.protect(stack(blocks).join('\n'), 'op', axis), end];
+    }
+
+    // Set aside accents and commands like \mathrel with their arguments, converted on their own.
+    wholeArguments(f: string): string {
+        let out = '';
+        let position = 0;
+        for (;;) {
+            WHOLE_ARGUMENT_RE.lastIndex = position;
+            const m = WHOLE_ARGUMENT_RE.exec(f);
+            if (!m) return out + f.slice(position);
+            out += f.slice(position, m.index);
+            const [command, name] = m;
+            const group = braceGroup(f, m.index + command.length);
+            if (!group) {   // not complete: keep the command as it is
+                out += command;
+                position = m.index + command.length;
+                continue;
+            }
+            const contents = group[0];
+            position = group[1];
+            const text = this.nested(contents, this.script, false)[0].join(' ');
+            if (ACCENTS.has(name)) {
+                // \hat{} and so on are symbols in replacements
+                out += text ? this.accent(name, text) : f.slice(m.index, position);
+                continue;
+            }
+            const cls = name.slice('math'.length);
+            NEGATIVE_SPACE_RE.lastIndex = position;
+            const limits = cls == 'op' && text && this.display ? this.symbolLimits(text, f, position) : null;
+            if (cls == 'op' && !text && NEGATIVE_SPACE_RE.test(f)) {
+                // \mathop{}\!d, a differential: the space of an operator, but only before it.
+                // TeX has no space there at the start of a formula or after an opening delimiter.
+                position = NEGATIVE_SPACE_RE.lastIndex;
+                out += /(?:^|[{([])\s*$/.test(out) ? '' : this.protect('', 'before op');
+            } else if (limits) {
+                out += limits[0];
+                position = limits[1];
+            } else {
+                // A symbol already in the class stays, so that it can also be a super- or subscript.
+                out += text && MATH_CLASS.get(text) == cls ? text : this.protect(text, cls);
+            }
+        }
+    }
+
+    // Converted text with an accent. An accent that isn't a line fits only one character, so
+    // over more of them it stays as LaTeX.
+    accent(name: string, text: string): string {
+        const [first, ...rest] = characters(text);
+        const mark = ACCENTS.get(name)!;
+        const cls = MATH_CLASS.get([...first][0]) ?? 'ord';
+        const scripts = rest.every((c) => SCRIPT_CHARS.has([...c][0]) || MATH_CLASS.get([...c][0]) == 'attach');
+        const latex = '\\' + name + '{' + text + '}';
+        if (/[\\^_]/.test(text)) return this.protect(latex, 'ord');   // something in it wasn't converted
+        if (!rest.length || scripts && (name == 'bar' || !LINE_ACCENTS.has(name))) {
+            // The accent of x_1 goes on the x.
+            return this.protect(first + mark + rest.join(''), ['attach', 'space'].includes(cls) ? 'ord' : cls);
+        }
+        return this.protect(LINE_ACCENTS.has(name) ? [first, ...rest].map((c) => c + mark).join('') : latex, 'ord');
     }
 
     // Split a line into [text, class] atoms with TeX's math classes.
@@ -472,16 +558,24 @@ class Converter {
     space(line: string): string {
         let out = '';
         let previous: [string, string] | null = null;
+        let afterSpace = false;   // whether a space was just added, with only empty atoms since
         for (const atom of this.atoms(line)) {
             if (previous && previous[1] != 'space' && atom[1] != 'space') {
                 const left = previous[1] == 'raw' ? 'ord' : previous[1];
-                const right = atom[1] == 'raw' ? 'ord' : atom[1];
+                // 'before op' is an operator that has space only before it. An empty atom, as from
+                // \mathrel{}, has one space around it, not two.
+                const right = atom[1] == 'raw' ? 'ord' : atom[1] == 'before op' ? 'op' : atom[1];
                 // An unconverted command keeps the space that ends it, as in \foo x.
                 const endsCommand = previous[1] == 'raw' && /[A-Za-z]$/.test(previous[0])
                     && /^[A-Za-z0-9]/.test(atom[0]);
-                if ((this.script ? SCRIPT_SPACED : SPACED).has(left + ' ' + right) || endsCommand) out += ' ';
+                const spaced = (this.script ? SCRIPT_SPACED : SPACED).has(left + ' ' + right);
+                if ((spaced || endsCommand) && !afterSpace) {
+                    out += ' ';
+                    afterSpace = true;
+                }
             }
             out += atom[0];
+            if (this.restore(atom[0])) afterSpace = false;
             previous = atom;
         }
         return out;
@@ -512,6 +606,10 @@ class Converter {
         if (this.vulgarFractions) {
             f = f.replace(NUMBER_FRACTION_RE, (whole, num, den) => VULGAR_FRACTIONS.get(num + '/' + den) ?? whole);
         }
+        // Catch cases like \not\subset and \not\in and convert them to
+        // use the combining character slash as in \slash{\subset}
+        f = f.replace(/\\not(\\[A-Za-z]+)/g, '\\slash{$1}');
+        f = this.wholeArguments(f);
         if (this.display) f = this.displayLayout(f);
         f = f.replace(MATRIX_RE, (_, env, body) => this.matrix(env, body));
         f = f.replace(TEXT_RE, (_, text) => this.protect(text, 'ord'));
@@ -525,26 +623,10 @@ class Converter {
         f = f.replace(/\\sqrt\s*\[([^\]]*)\]/g, (_, n) =>
             ['3', '4'].includes(n.trim()) ? '\\sqrt[' + n.trim() + ']' : '^{' + n.trim() + '}\\sqrt');
 
-        // Catch cases like \not\subset and \not\in and convert them to
-        // use the combining character slash as in \slash{\subset}
-        f = f.replace(/\\not(\\[A-z]+)/g, '\\slash{$1}');
         // Remove delimiter sizing, which plain text can't show: \left( -> ( and
         // \bigl\{ -> \{. The null delimiters \left. and \right. disappear.
         f = f.replace(/\\(?:left|right)\s*\./g, '');
         f = f.replace(/\\(?:left|right|middle|[Bb]igg?[lrm]?)(?![A-Za-z])\s*/g, '');
-        // escape combining marks with a space after the backslash
-        for (const ic in combiningmarks) {
-            const c = combiningmarks[ic];
-
-            let i = -1;
-            while (
-                (i = f.indexOf(c[0] + '{', i+1)) > -1
-                && f.indexOf("}", i+1) > i
-            ) {
-                f = f.slice(0, i+1) + ' ' + f.slice(i+1);
-            }
-        }
-
         // console.log(replacements);
         for (const ir in replacements) {
             const r = replacements[ir];
@@ -553,10 +635,6 @@ class Converter {
             if (f.includes(r[0])) {
                 // dirty way of a replaceAll():
                 f = wholeCommand ? f.replace(wholeCommand, () => u) : f.split(r[0]).join(u);
-            }
-
-            if (r[0].slice(-2) == '{}') {
-                f = f.split('\\ '+r[0].slice(1)).join(u);
             }
         }
 
@@ -573,20 +651,6 @@ class Converter {
             const r = subsuperscripts[ir];
             // dirty way of a replaceAll():
             f = f.split(r[0]).join(r[1]);
-        }
-
-        // combining marks (unicode char modifies previous char)
-        for (const ic in combiningmarks) {
-            const c = combiningmarks[ic];
-
-            let i = -1;
-            while (
-                (i = f.indexOf('\\ '+c[0].slice(1)+'{', i+1)) > -1
-                && f.indexOf("}", i+1) > i
-            ) {
-                const newString = f[i+c[0].length+2] + c[1];
-                f = f.slice(0,i)+newString+f.slice(i+1+c[0].length+3);
-            }
         }
 
         // Fractions, \frac{a + b}{c} -> (a + b)/c or stacked in display style,

@@ -226,3 +226,75 @@ def test_display_matrix_cell_with_fraction():
         '⎢    d     ⎥\n'
         '⎢x  ──── x²⎥\n'
         '⎣    dx    ⎦')
+
+
+@pytest.mark.parametrize('latex, expected', [
+    # lines go over every character
+    ('\\overline{ab}', 'a\u0305b\u0305'),
+    ('\\underline{ab}_1', 'a\u0332b\u0332₁'),
+    ('\\overline{a + b}', 'a\u0305 \u0305+\u0305 \u0305b\u0305'),
+    ('\\overline{\\overline{A} \\cup B}', 'A\u0305\u0305 \u0305∪\u0305 \u0305B\u0305'),
+    # one character, whatever its font, braces, or scripts
+    ('\\hat{\\mathbf{e}}_1', '𝐞\u0302₁'),
+    ('\\hat{{x}}', 'x\u0302'),
+    ('\\hat {x}', 'x\u0302'),
+    ('\\bar{x_1}', 'x\u0305₁'),
+    ('\\overline{x_1}', 'x\u0305₁\u0305'),
+    ('\\dot{\\hat{x}}', 'x\u0302\u0307'),
+    ('\\widehat{x} \\mathring{A}', 'x\u0302A\u030a'),
+    # other accents fit only one character
+    ('\\vec{AB} + c', '\\vec{AB} + c'),
+    ('\\hat{\\foo}', '\\hat{\\foo}'),
+    ('\\hat{a', '\\hat{a'),
+    # a relation with a slash is still a relation
+    ('x \\not\\in A', 'x ∈\u0338 A'),
+    ('\\frac{\\overline{ab}}{2}', 'a\u0305b\u0305/2'),
+])
+def test_accents(latex, expected):
+    assert math(latex) == expected
+
+
+def test_accent_in_text_and_display():
+    assert unicodeit.replace('\\overline{ab} \\hat{x}') == 'a\u0305b\u0305 x\u0302'
+    assert display('\\overline{\\frac{a}{b}}') == 'a\u0305/\u0305b\u0305'
+
+
+@pytest.mark.parametrize('latex, expected', [
+    # spaced by the class and by what is next to it
+    ('x \\mathrel{R} y', 'x R y'),
+    ('x\\mathrel R y', 'x R y'),
+    ('x \\mathrel{\\text{is in}} (y)', 'x is in (y)'),
+    ('(\\mathrel{R})', '(R)'),
+    ('x \\mathrel{:}= y', 'x := y'),
+    ('x \\mathrel{:}\\mathrel{=} y', 'x := y'),
+    ('x \\mathrel{\\mathop{:}}= y', 'x := y'),
+    ('x \\mathrel{+}= y', 'x += y'),
+    ('x \\mathbin{R} y', 'x R y'),
+    ('\\mathbin{R} y', 'Ry'),
+    ('x \\mathop{F} y', 'x F y'),
+    ('\\mathop{F}(y)', 'F(y)'),
+    ('x = \\mathop{F} y', 'x = F y'),
+    ('x \\mathop{\\mathrm{argmax}}_i y', 'x argmaxᵢ y'),
+    ('a \\mathord{+} b', 'a+b'),
+    ('\\mathopen{|}x\\mathclose{|} + 1', '|x| + 1'),
+    # a symbol that already has the class can be a script
+    ('x^\\mathbin{+}', 'x⁺'),
+    # empty atoms add their space once
+    ('x \\mathrel{}|\\mathrel{} y', 'x | y'),
+    ('x \\mathrel{}:\\mathrel{} y', 'x : y'),
+    # differentials
+    ('\\int_0^1 x \\mathop{}\\!dx', '∫₀¹ x dx'),
+    ('\\int f(x) \\, \\mathop{}\\!dx', '∫ f(x)\u2009dx'),
+    ('\\mathop{}\\!dx \\mathop{}\\!dy', 'dx dy'),
+    ('\\frac{\\mathop{}\\!dy}{\\mathop{}\\!dx}', 'dy/dx'),
+    ('e^{\\mathop{}\\!dx}', 'eᵈˣ'),
+    ('\\mathrel{x', '\\mathrel{x'),
+])
+def test_class_commands(latex, expected):
+    assert math(latex) == expected
+
+
+def test_class_commands_without_math_spacing_and_in_display():
+    assert unicodeit.replace('x \\mathrel{R} y') == 'x R y'
+    assert display('\\mathop{F}_{i=1} x') == ' F  x\ni=1'
+    assert display('\\frac{\\mathop{}\\!dy}{\\mathop{}\\!dx}') == ' dy\n────\n dx'

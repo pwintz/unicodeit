@@ -205,6 +205,28 @@ describe('Symbols', () => {
     });
   });
 
+  describe('accents and math classes', () => {
+    const math = (latex: string) => replace(latex, { mathSpacing: true });
+    it('draws lines over every character', done => {
+      expect(math('\\overline{ab}')).to.equal('a\u0305b\u0305');
+      expect(math('\\bar{x_1}')).to.equal('x\u0305₁');
+      expect(math('\\hat{\\mathbf{e}}_1')).to.equal('𝐞\u0302₁');
+      expect(math('\\widehat{x}')).to.equal('x\u0302');
+      expect(math('\\vec{AB}')).to.equal('\\vec{AB}');
+      done();
+    });
+    it('spaces commands like \\mathrel by what is next to them', done => {
+      expect(math('x \\mathrel{R} y')).to.equal('x R y');
+      expect(math('(\\mathrel{R})')).to.equal('(R)');
+      expect(math('x \\mathrel{:}= y')).to.equal('x := y');
+      expect(math('x \\mathop{F}(y)')).to.equal('x F(y)');
+      expect(math('x \\mathrel{}|\\mathrel{} y')).to.equal('x | y');
+      expect(math('\\int x \\mathop{}\\!dx')).to.equal('∫ x dx');
+      expect(math('\\frac{\\mathop{}\\!dy}{\\mathop{}\\!dx}')).to.equal('dy/dx');
+      done();
+    });
+  });
+
   describe('layout', () => {
     it('writes fractions inline', done => {
       expect(replace('\\frac{a}{b}')).to.equal('a/b');
